@@ -962,6 +962,15 @@ fn walk_entry(
             let path = entry.path();
             let abs_path = match path.canonicalize() {
                 Ok(abs_path) => abs_path,
+                // Found by the walk but removed before we got to it (e.g. a temporary file
+                // owned by another process). Only an explicitly passed path should error.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {
+                    log::warn!(
+                        "{}: file disappeared during the scan, skipping",
+                        path.display()
+                    );
+                    return Ok(());
+                }
                 Err(err) => {
                     report_error(err, Some(path), reporter)?;
                     // Avoid a failed `engine.policy` lookup
@@ -1166,5 +1175,32 @@ mod test {
         assert_eq!(line, expected_line);
         assert_eq!(offset, 28);
         assert_eq!(line[offset], buffer[buffer_offset]);
+    }
+
+    #[test]
+    fn test_walk_entry_skips_file_that_disappeared() {
+        struct CountingReporter(std::sync::atomic::AtomicUsize);
+        impl report::Report for CountingReporter {
+            fn report(&self, _msg: report::Message<'_>) -> Result<(), std::io::Error> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let temp = assert_fs::TempDir::new().unwrap();
+        let file = temp.path().join("gone.txt");
+        std::fs::write(&file, "hello").unwrap();
+        // List the directory first, then remove the file, like another process would mid-scan.
+        let entries: Vec<_> = ignore::WalkBuilder::new(temp.path()).build().collect();
+        std::fs::remove_file(&file).unwrap();
+
+        let storage = crate::policy::ConfigStorage::new();
+        let mut engine = crate::policy::ConfigEngine::new(&storage);
+        engine.set_isolated(true);
+        let reporter = CountingReporter(Default::default());
+        for entry in entries {
+            walk_entry(entry, &Typos, &engine, &reporter, false).unwrap();
+        }
+        assert_eq!(reporter.0.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
